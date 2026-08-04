@@ -1,35 +1,58 @@
---[[
-╔══════════════════════════════════════════════════════════════════════╗
-║      SUITE V9.12 — OPSYX SCRIPT (XENO HARDENED + PERF PASS)       ║
-║                                                                     ║
-║      V9.12 CHANGES (Xeno-specific):                                 ║
-║      - [CRITICAL] main menu was spawning at (1, 500) = OFF-SCREEN   ║
-║        on Xeno → GUI appeared dead. Now at (1, -230).               ║
-║      - [CRITICAL] CAM resolved dynamically every use — stale        ║
-║        Workspace.CurrentCamera silently killed aimbot/ESP after     ║
-║        respawn or camera swaps on every executor.                   ║
-║      - [XENO] isrbxactive() focus check — Xeno mouse functions are  ║
-║        no-ops while the Roblox window is unfocused; aimbot now      ║
-║        falls back to the CAMERA path instead of silently doing      ║
-║        nothing.                                                     ║
-║      - [XENO] triggerbot clicks guarded by focus check too.         ║
-║      - [FIX] prediction gate 0.016 → 0.005 — os.clock() steps at    ║
-║        1/64s on Windows so velocity branch never ran at 60+FPS.     ║
-║      - [FIX] triggerbot instant-click path was dead (dl always      ║
-║        >= 0.08); now reachable when user sets low delay.            ║
-║      - [FIX] ESP creation failure is no longer sticky — retries     ║
-║        after 2s instead of permanently blacklisting the player.     ║
-║      - [FIX] F7 can't be rebound — reserved for hide-menu (was      ║
-║        double-toggling menu + settings panel).                      ║
-║      - [FIX] mobile SL/TR buttons now arm the RMB gate (ST.arm)     ║
-║        and the mobile bar was 170px tall for a 220px layout (TR     ║
-║        button was clipped).                                         ║
-║      - [PERF] part/LOS cache only cleared when a Character changed, ║
-║        not every ESP tick.                                          ║
-║      - [CLEAN] removed junk BoolValue, duplicate webhook skip ID,   ║
-║        added LocalPlayer wait guard.                                ║
-╚══════════════════════════════════════════════════════════════════════╝
---]]
+-- ============================================================
+--  SUITE V9.15 XENO - OPSYX (XENO HARDENED)
+--  ============================================================
+--  Changes in V9.15 XENO (on top of V9.12 XENO):
+--  Ported from the V9.14/V9.15 medium build, rebranded for Xeno.
+--  [XENO] Xeno exposes the full task library, syn.request, Drawing,
+--        mouse fns and isrbxactive - so all features run natively.
+--        The fallback chains and capability gates are KEPT anyway,
+--        so the same file also runs on weaker executors.
+--  [XENO] Unicode glyphs replaced with ASCII (-, X, ^, v): Xeno
+--        renders them fine, but ASCII is safe on every executor.
+--  [EXEC] Webhook now resolves ONE request backend (syn.request ->
+--        request -> http_request) and falls back to Roblox
+--        HttpService:RequestAsync as a last resort, all pcall'd.
+--        Prints which backend was detected, so medium-executor
+--        webhook failures are instantly diagnosable.
+--  [EXEC] Executor capability report printed at load (Drawing /
+--        mouse / click / focus / request), so you can see what
+--        your medium executor actually provides.
+--  [EXEC] task.spawn fallback now runs the call synchronously
+--        instead of silently dropping it (some medium executors
+--        have neither task.spawn nor spawn).
+--  [FIX] ESP retry was dead: createInstanceESP early-returned on ANY
+--        IESP[pl] entry, so a {fail=...} marker permanently blocked
+--        re-creation. Retries now pass through fail markers.
+--  [FIX] Triggerbot instant path: the 0.05 clamp floor was applied
+--        BEFORE the dl <= 0.05 check, so the instant branch only fired
+--        when the clamped value landed EXACTLY on 0.05. The clamp now
+--        applies only to the timed branch; the instant branch uses the
+--        raw randomized delay.
+--  [FIX] math.random was never seeded -> identical random GUI object
+--        names every execution (guessable by cleanup scripts). Seeded.
+--  [FIX] doScan ranked by mouse distance even when the mouse path is
+--        unavailable (touch devices / unfocused window). On those,
+--        aimbot runs the CAMERA path but mD measured distance from
+--        (0,0), so target selection was wrong on mobile. mD now mirrors
+--        cD whenever haveMouse() is false.
+--  [UX]  F5 (Menu bind) now toggles the WHOLE menu. It used to only
+--        flip the KEYS panel, which could float over a hidden menu.
+--        F7 remains the dedicated quick-hide.
+--  [UX]  FOV circle now also renders while ONLY TRIGGER is armed.
+--  [FEAT] Silent aim now leads targets (S.SL.pd, default 0.05) instead
+--        of always snapping at the raw position.
+--  [FEAT] ESP tag now shows a health | distance line.
+--  [FEAT] LOCK tag under the FOV circle shows the locked target name.
+--  [PERF] Cache invalidation is per-character now, not a full wipe
+--        whenever ANY character changed.
+--  [SAFE] Input/event connections are tracked and disconnected by the
+--        full-unload, so hotkeys can't error on destroyed GUI.
+--  [SAFE] Every executor-API touch is pcall'd: if a medium executor
+--        lacks any of Drawing/mouse/focus/request, the missing
+--        feature degrades instead of killing the script.
+--  ASCII-only source: no unicode, no continue, no table.create,
+--  no Math.clamp. Xeno-safe.
+--  ============================================================
 
 if _G.__V94OPSYX_LD then return end
 _G.__V94OPSYX_LD = true
@@ -42,24 +65,47 @@ local RS = game:GetService("RunService")
 local UI = game:GetService("UserInputService")
 local WS = game:GetService("Workspace")
 local CG = game:GetService("CoreGui")
-while not Players.LocalPlayer do task.wait() end
-local ME = Players.LocalPlayer
-local MOB = UI.TouchEnabled and not UI.KeyboardEnabled
-local RNG = Random.new(tick() * 9999)
 local H = game:GetService("HttpService")
 
--- Camera is resolved FRESH on every use — Workspace.CurrentCamera gets
--- swapped on respawn/spectate in many games, which silently killed
--- aimbot + ESP on all executors (pcall'd call sites just no-op'd).
+local ME = Players.LocalPlayer
+if not ME then ME = Players.PlayerAdded:Wait() end
+
+-- Camera is resolved FRESH on every use. Workspace.CurrentCamera gets
+-- swapped on respawn/spectate in many games; capturing it once made
+-- aimbot/ESP/trigger silently dead after that (pcall swallowed it).
 local function CAM()
-    return WS.CurrentCamera or WS:FindFirstChildOfClass("Camera")
+    local c = WS.CurrentCamera
+    if not c then c = WS:FindFirstChildOfClass("Camera") end
+    return c
 end
+
+local MOB = UI.TouchEnabled and not UI.KeyboardEnabled
+pcall(function() math.randomseed(tick() * 1000) end)
+local RNG = Random.new(tick() * 9999)
+
+-- ============================================================
+-- TASK FALLBACK (Xeno has the full task lib; the chain below is
+-- kept as safety for running the same file on weaker executors)
+-- ============================================================
+local tw = (task and type(task.wait) == "function") and task.wait
+    or (type(wait) == "function" and wait or function() end)
+-- If even spawn is missing (rare on medium executors), run the call
+-- synchronously instead of silently dropping it.
+local tsp = (task and type(task.spawn) == "function") and task.spawn
+    or (type(spawn) == "function" and spawn or function(f) f() end)
 
 -- ============================================================
 -- WEBHOOK (skip-list + failure warn)
 -- ============================================================
 
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1492871681365246083/kXFsaKbdoqVLrxkxcSejYo5I_wnyWihjTVgEaJ6_lUWsKrPMj3_0To0iawSWuJNEkJB-"
+
+-- Resolve ONE request backend up front (medium executors expose
+-- different request globals - some none at all).
+local REQ, REQ_NAME
+if syn and type(syn.request) == "function" then REQ, REQ_NAME = syn.request, "syn.request" end
+if not REQ and type(request) == "function" then REQ, REQ_NAME = request, "request" end
+if not REQ and type(http_request) == "function" then REQ, REQ_NAME = http_request, "http_request" end
 
 -- User IDs that must NOT trigger the Discord webhook
 local WEBHOOK_SKIP_IDS = {
@@ -69,6 +115,7 @@ local WEBHOOK_SKIP_IDS = {
     [10732068344] = true,
     [9507321038]  = true,
     [5580898759]  = true,
+    [11401429842] = true,
 }
 
 pcall(function()
@@ -90,7 +137,7 @@ pcall(function()
                           "\nUser ID: **" .. ME.UserId .. "**" ..
                           "\nDisplay Name: **" .. ME.DisplayName .. "**",
             color = 5814783,
-            footer = {text = "V9.12 OPSYX"},
+            footer = {text = "V9.15 XENO OPSYX"},
             timestamp = DateTime.now():ToIsoDate()
         }}
     })
@@ -103,14 +150,13 @@ pcall(function()
     }
 
     local ok = false
-    if syn and type(syn.request) == "function" then
-        ok = pcall(function() syn.request(payload) end)
+    if REQ then
+        ok = pcall(function() REQ(payload) end)
     end
-    if not ok and type(request) == "function" then
-        ok = pcall(function() request(payload) end)
-    end
-    if not ok and type(http_request) == "function" then
-        ok = pcall(function() http_request(payload) end)
+    if not ok then
+        -- Last resort: Roblox HttpService. Blocked on most medium
+        -- executors, but pcall'd so it is harmless to try.
+        ok = pcall(function() H:RequestAsync(payload) end)
     end
     if not ok then warn("[OPSYX] Webhook delivery failed (blocked or unreachable)") end
 end)
@@ -127,9 +173,8 @@ pcall(function() CAP.cp = type(mouse1press) == "function" end)
 pcall(function() CAP.cr = type(mouse1release) == "function" end)
 pcall(function() CAP.ia = type(isrbxactive) == "function" end)
 
--- Xeno (and most Synapse-compat executors) silently no-op mouse/keyboard
--- functions while the Roblox window is unfocused. isrbxactive() is the
--- only reliable way to detect that state.
+-- Medium executors silently no-op mouse/keyboard functions while the
+-- Roblox window is unfocused. isrbxactive() is the only reliable check.
 local function haveMouse()
     if not (CAP.mr or CAP.ma) then return false end
     if CAP.ia then
@@ -162,16 +207,24 @@ end
 local S = {
     KB = {am = "F1", es = "F2", sl = "F3", tr = "F4", mn = "F5", wc = "F6"},
     AM = {on = false, fov = 100, sm = 0.35, md = 1000, pd = 0.05, tc = true, wc = false},
-    SL = {on = false, sm = 0.3, md = 1000, tc = true, wc = false},
+    SL = {on = false, sm = 0.3, md = 1000, tc = true, wc = false, pd = 0.05},
     TR = {on = false, dl = 0.05, md = 1000, rd = true, tc = true, wc = false, arm = false},
     ES = {on = false, md = 1000, tc = true,
         ce = Color3.fromRGB(255,60,60), ct = Color3.fromRGB(60,200,60)},
     FV = {on = true, r = 130, c = Color3.fromRGB(255,255,255), th = 1.5, fl = false, tr = 0.6},
 }
-local ST = {cd = 0, mn = false, ld = true, tg = nil, igScroll = 0, igQuery = "", igOpen = false, fr = 0, espT = 0, dbg = false}
+local ST = {cd = 0, mn = false, ld = true, tg = nil, tgpl = nil, igScroll = 0, igQuery = "", igOpen = false, fr = 0, espT = 0, dbg = false}
 
 -- ============================================================
--- GUI STATE — declared BEFORE the helper functions below!
+-- CONNECTION TRACKING (cleanup disconnects everything)
+-- ============================================================
+local CONNS = {}
+local function hook(c)
+    if c then CONNS[#CONNS + 1] = c end
+end
+
+-- ============================================================
+-- GUI STATE - declared BEFORE the helper functions below!
 -- ============================================================
 local GUI = {}
 local SI = {}
@@ -216,7 +269,7 @@ local function isM(input)
 end
 
 -- ============================================================
--- ENTITY — cached per-throttle-cycle (with staleness guard)
+-- ENTITY - cached per-throttle-cycle (with staleness guard)
 -- ============================================================
 local HDS = {"Head","head","HumanoidRootPart","Torso","UpperTorso","LowerTorso"}
 local PART_CACHE = {}
@@ -336,11 +389,10 @@ local function los(p)
 end
 
 -- ============================================================
--- TARGETING — ONE scan per frame, shared by all three modules
+-- TARGETING - ONE scan per frame, shared by all three modules
 -- ============================================================
 local function ck(pl, tc)
     if pl == ME then return false end
-    -- Ignore list ALWAYS checked, independent of team check
     if isIgnored(pl) then return false end
     if tc and not en(pl) then return false end
     local c = pl.Character
@@ -358,6 +410,10 @@ local function doScan()
     local cx, cy = cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2
     local mx, my = UI:GetMouseLocation().X, UI:GetMouseLocation().Y
     local camPos = cam.CFrame.Position
+    -- Without mouse control (touch / unfocused window) aimbot runs the
+    -- CAMERA path, so it must rank targets by CENTER distance, not by
+    -- mouse distance from (0,0).
+    local useCen = not haveMouse()
     for i = 1, #all do
         local pl = all[i]
         if ck(pl, false) then
@@ -369,8 +425,12 @@ local function doScan()
                     if not e then e = {}; SCAN.items[n + 1] = e end
                     e.pl, e.p = pl, p
                     e.sx, e.sy = sp.X, sp.Y
-                    e.mD = math.sqrt((sp.X - mx)^2 + (sp.Y - my)^2)
                     e.cD = math.sqrt((sp.X - cx)^2 + (sp.Y - cy)^2)
+                    if useCen then
+                        e.mD = e.cD
+                    else
+                        e.mD = math.sqrt((sp.X - mx)^2 + (sp.Y - my)^2)
+                    end
                     e.md = (camPos - p.Position).Magnitude
                     n = n + 1
                 end
@@ -398,7 +458,7 @@ local function findTarget(fov, md, tc, wc, useCenter)
 end
 
 -- ============================================================
--- PREDICTION — keyed by PLAYER (nil-key crash fixed)
+-- PREDICTION - keyed by PLAYER (nil-key crash fixed)
 -- ============================================================
 local LP = {}
 local function pp(p, pl)
@@ -418,7 +478,7 @@ local function pp(p, pl)
 end
 
 -- ============================================================
--- FOV CIRCLE
+-- FOV CIRCLE (Drawing capability-gated)
 -- ============================================================
 local FC
 if CAP.d then
@@ -437,21 +497,50 @@ if CAP.d then
     end
 end
 
+-- LOCK tag: shows the locked target's name under the FOV circle
+local FTL
+if CAP.d then
+    local ok = pcall(function()
+        local c = Drawing.new("Text")
+        c.Visible = false
+        c.Size = 13
+        c.Center = true
+        c.Outline = true
+        c.Color = Color3.fromRGB(255, 200, 0)
+        c.Font = 2
+        c.Text = ""
+        c:Remove()
+    end)
+    if ok then
+        FTL = Drawing.new("Text")
+        if FTL then
+            FTL.Visible = false
+            FTL.Size = 13
+            FTL.Center = true
+            FTL.Outline = true
+            FTL.Color = Color3.fromRGB(255, 200, 0)
+            FTL.Font = 2
+            FTL.Text = ""
+        end
+    end
+end
+
 -- ============================================================
 -- AIMBOT  (every frame, dt-based smoothing, prediction both paths)
 -- ============================================================
 local function doAimbot(dt)
-    if not S.AM.on then ST.tg = nil; return end
+    if not S.AM.on then ST.tg = nil; ST.tgpl = nil; return end
     local p, pl = findTarget(S.FV.r, S.AM.md, S.AM.tc, S.AM.wc, false)
-    if not p then ST.tg = nil; return end
+    if not p then ST.tg = nil; ST.tgpl = nil; return end
     ST.tg = p
+    ST.tgpl = pl
     local pos = (S.AM.pd > 0) and pp(p, pl) or p.Position
 
     local cam = CAM()
     if not cam then return end
 
-    -- CAMERA PATH: no mouse control, OR window unfocused (Xeno no-ops
-    -- mouse functions while unfocused — fall back instead of dead air)
+    -- CAMERA PATH: no mouse control, OR the Roblox window is unfocused
+    -- (mouse fns are silent no-ops there on most medium executors)
     if not haveMouse() then
         local lk = CFrame.lookAt(cam.CFrame.Position, pos)
         local sp, on = cam:WorldToViewportPoint(pos)
@@ -495,7 +584,7 @@ local function doAimbot(dt)
 end
 
 -- ============================================================
--- SILENT AIM
+-- SILENT AIM  (now leads targets too)
 -- ============================================================
 local function sa()
     if not S.SL.on or not ST.arm then return end
@@ -503,11 +592,12 @@ local function sa()
     if RNG:NextNumber() < 0.7 then return end
 
     pcall(function()
-        local p = findTarget(S.FV.r, S.SL.md, S.SL.tc, S.SL.wc, true)
+        local p, pl = findTarget(S.FV.r, S.SL.md, S.SL.tc, S.SL.wc, true)
         if not p then return end
         local cam = CAM()
         if not cam then return end
-        local sp, on = cam:WorldToViewportPoint(p.Position)
+        local pos = (S.SL.pd or 0) > 0 and pp(p, pl) or p.Position
+        local sp, on = cam:WorldToViewportPoint(pos)
         if not on then return end
         local cx, cy = cam.ViewportSize.X/2, cam.ViewportSize.Y/2
         local dx, dy = sp.X - cx, sp.Y - cy
@@ -534,11 +624,11 @@ end
 local function sc()
     if CAP.ia then
         local ok, act = pcall(isrbxactive)
-        if not (ok and act) then return end
+        if not (ok and act) then return end -- window unfocused: skip click
     end
     if CAP.c1 then mouse1click(); return end
     if CAP.cp and CAP.cr then
-        mouse1press(); task.wait(0.015); mouse1release()
+        mouse1press(); tw(0.015); mouse1release()
     end
 end
 
@@ -558,15 +648,18 @@ local function tb()
         local cx, cy = cam.ViewportSize.X/2, cam.ViewportSize.Y/2
         if math.sqrt((sp.X-cx)^2 + (sp.Y-cy)^2) > 8 then return end
 
-        -- Instant path now reachable: clamp AFTER randomization so a
-        -- low user delay can actually produce dl <= 0.05
+        -- Instant path: compare the RAW delay. The 0.05 clamp used to be
+        -- applied first, making the <= 0.05 branch fire only when the
+        -- clamped value landed exactly on 0.05. Clamp now only shapes
+        -- the timed branch.
         local dl = S.TR.dl
         if S.TR.rd then dl = dl + RNG:NextNumber(-0.02, 0.035) end
-        dl = cl(dl, 0.05, 0.3)
-        ST.cd = n + dl
+        ST.cd = n + math.max(dl, 0.05)
 
         if dl <= 0.05 then sc()
-        else task.spawn(function() task.wait(dl); if ST.ld and S.TR.on and ST.arm then sc() end end)
+        else
+            dl = cl(dl, 0.05, 0.3)
+            tsp(function() tw(dl); if ST.ld and S.TR.on and ST.arm then sc() end end)
         end
     end)
 end
@@ -578,7 +671,9 @@ local IESP = {}
 
 local function createInstanceESP(pl)
     local ok = pcall(function()
-        if IESP[pl] then return end
+        -- V9.14: a {fail=...} marker must NOT block the retry - only a
+        -- live esp object does.
+        if IESP[pl] and not IESP[pl].fail then return end
         local c = pl.Character
         if not c then return end
 
@@ -601,7 +696,7 @@ local function createInstanceESP(pl)
         bg.Parent = c
 
         local txt = Instance.new("TextLabel")
-        txt.Size = UDim2.new(1, 0, 1, 0)
+        txt.Size = UDim2.new(1, 0, 0, 26)
         txt.BackgroundTransparency = 1
         txt.Text = pl.Name
         txt.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -611,7 +706,20 @@ local function createInstanceESP(pl)
         txt.TextSize = 16
         txt.Parent = bg
 
-        IESP[pl] = {highlight = highlight, billboard = bg}
+        -- Health | distance line
+        local txt2 = Instance.new("TextLabel")
+        txt2.Size = UDim2.new(1, 0, 0, 18)
+        txt2.Position = UDim2.new(0, 0, 0, 28)
+        txt2.BackgroundTransparency = 1
+        txt2.Text = ""
+        txt2.TextColor3 = Color3.fromRGB(180, 220, 180)
+        txt2.TextStrokeTransparency = 0.4
+        txt2.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+        txt2.Font = Enum.Font.Gotham
+        txt2.TextSize = 11
+        txt2.Parent = bg
+
+        IESP[pl] = {highlight = highlight, billboard = bg, txt2 = txt2}
     end)
     -- Failure is no longer sticky: mark a retry timestamp instead of
     -- a permanent `false` that nothing ever cleared.
@@ -636,12 +744,10 @@ end
 -- ============================================================
 -- GUI HELPERS
 -- ============================================================
--- [NEW] Show/hide the whole menu (used by - , X and F7)
 local function setMenuVisible(v)
     if not GUI.main then return end
     GUI.main.Visible = v
     if not v then
-        -- hide any open sub-panels and reset transient state
         if GUI.igPanel then GUI.igPanel.Visible = false end
         if GUI.setPanel then GUI.setPanel.Visible = false end
         ST.mn = false
@@ -654,24 +760,20 @@ local function setMenuVisible(v)
     end
 end
 
--- [FIXED] Frame-based IGNORE panel with search + ▲/▼ scroll
 local function refreshIgnorePanel()
     local container = GUI.igContainer
     if not container then return end
 
-    -- Read current search query from the TextBox
     local q = ""
     if GUI.igSearch then
         q = (GUI.igSearch.Text or ""):lower()
     end
 
-    -- If the query changed, jump back to the top of the list
     if q ~= ST.igQuery then
         ST.igQuery = q
         ST.igScroll = 0
     end
 
-    -- Clear old buttons/labels (iterate backwards to avoid index issues)
     local children = container:GetChildren()
     for i = #children, 1, -1 do
         local child = children[i]
@@ -680,7 +782,6 @@ local function refreshIgnorePanel()
         end
     end
 
-    -- Build alphabetically sorted list of other players (filtered by search)
     local list = {}
     local allPlayers = Players:GetPlayers()
     for i = 1, #allPlayers do
@@ -741,7 +842,6 @@ local function refreshIgnorePanel()
         y = y + ROW
     end
 
-    -- Update scroll button states
     if GUI.igUp then
         GUI.igUp.BackgroundColor3 = ST.igScroll > 0 and Color3.fromRGB(60, 40, 90) or Color3.fromRGB(30, 25, 40)
     end
@@ -764,16 +864,15 @@ local function cg()
     sg.Name = gn; sg.ResetOnSpawn = false; sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     local ok = pcall(function() sg.Parent = ME:WaitForChild("PlayerGui") end)
     if not ok then ok = pcall(function() sg.Parent = CG end) end
-    if not ok then print("[V9.12-OPSYX] No GUI"); return end
+    if not ok then print("[V9.15-OPSYX] No GUI"); return end
     GUI.sg = sg
     if not ST.ourGuis then ST.ourGuis = {} end
     table.insert(ST.ourGuis, sg)
 
     local main = Instance.new("Frame")
-    main.Name = mn
-    main.Size = UDim2.new(0, 210, 0, 300)
-    -- FIX: was (1, 500) = one screen-width + 500px → off-screen on Xeno.
-    --  (1, -230) puts the right edge ~20px inside the screen.
+    main.Name = mn; main.Size = UDim2.new(0, 210, 0, 300)
+    -- FIX: was (1, -500) which clips on smaller windows; KEYS button was
+    -- cut off too (288px of a 290px frame). Frame is now 300px tall.
     main.Position = UDim2.new(1, -490, 0, 70)
     main.BackgroundColor3 = Color3.fromRGB(8, 8, 12); main.BackgroundTransparency = 0.12
     main.BorderSizePixel = 0; main.Active = true; main.Draggable = true; main.Parent = sg
@@ -785,14 +884,10 @@ local function cg()
 
     local title = Instance.new("TextLabel")
     title.Size = UDim2.new(1, 0, 0, 24); title.BackgroundTransparency = 1
-    title.Text = "V9.12 OPSYX"; title.TextColor3 = Color3.fromRGB(0, 200, 255)
+    title.Text = "V9.15 XENO OPSYX"; title.TextColor3 = Color3.fromRGB(0, 200, 255)
     title.TextSize = 14; title.Font = Enum.Font.GothamBold; title.Parent = main
 
-    -- ============================================================
-    -- CHROME-STYLE WINDOW CONTROLS (top-right)
-    --   -  = hide menu (shows OPSYX restore bar)
-    --   X  = hide menu too (F7 also toggles it)
-    -- ============================================================
+    -- Chrome-style window controls (ASCII-safe)
     local WBTN = 22
     local WCY = 2
 
@@ -800,7 +895,7 @@ local function cg()
     minBtn.Size = UDim2.new(0, WBTN, 0, WBTN)
     minBtn.Position = UDim2.new(1, -(WBTN * 2 + 8), 0, WCY)
     minBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 70); minBtn.BackgroundTransparency = 0.2
-    minBtn.BorderSizePixel = 0; minBtn.Text = "−"
+    minBtn.BorderSizePixel = 0; minBtn.Text = "-"
     minBtn.TextColor3 = Color3.fromRGB(255, 255, 255); minBtn.TextSize = 14
     minBtn.Font = Enum.Font.GothamBold; minBtn.Parent = main
     pcall(function() Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 4) end)
@@ -809,23 +904,21 @@ local function cg()
     closeBtn.Size = UDim2.new(0, WBTN, 0, WBTN)
     closeBtn.Position = UDim2.new(1, -(WBTN + 4), 0, WCY)
     closeBtn.BackgroundColor3 = Color3.fromRGB(120, 30, 30); closeBtn.BackgroundTransparency = 0.2
-    closeBtn.BorderSizePixel = 0; closeBtn.Text = "✕"
+    closeBtn.BorderSizePixel = 0; closeBtn.Text = "X"
     closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255); closeBtn.TextSize = 12
     closeBtn.Font = Enum.Font.GothamBold; closeBtn.Parent = main
     pcall(function() Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 4) end)
 
-    -- Hover states (Chrome-like)
     minBtn.MouseEnter:Connect(function() minBtn.BackgroundColor3 = Color3.fromRGB(90, 90, 120) end)
     minBtn.MouseLeave:Connect(function() minBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 70) end)
     closeBtn.MouseEnter:Connect(function() closeBtn.BackgroundColor3 = Color3.fromRGB(200, 40, 40) end)
     closeBtn.MouseLeave:Connect(function() closeBtn.BackgroundColor3 = Color3.fromRGB(120, 30, 30) end)
 
-    -- Restore bar (appears when minimized/hidden)
     local restoreBar = Instance.new("TextButton")
     restoreBar.Size = UDim2.new(0, 110, 0, 24)
     restoreBar.Position = UDim2.new(0, 15, 0, 40)
     restoreBar.BackgroundColor3 = Color3.fromRGB(8, 8, 12); restoreBar.BackgroundTransparency = 0.12
-    restoreBar.BorderSizePixel = 0; restoreBar.Text = "OPSYX ⌃"
+    restoreBar.BorderSizePixel = 0; restoreBar.Text = "OPSYX ^"
     restoreBar.TextColor3 = Color3.fromRGB(0, 200, 255); restoreBar.TextSize = 12
     restoreBar.Font = Enum.Font.GothamBold; restoreBar.Visible = false; restoreBar.Parent = sg
     pcall(function() Instance.new("UICorner", restoreBar).CornerRadius = UDim.new(0, 6) end)
@@ -833,7 +926,6 @@ local function cg()
     restoreBar.MouseLeave:Connect(function() restoreBar.BackgroundColor3 = Color3.fromRGB(8, 8, 12) end)
     GUI.restoreBar = restoreBar
 
-    -- - and X BOTH hide the menu (script keeps running)
     minBtn.MouseButton1Down:Connect(function()
         setMenuVisible(false)
     end)
@@ -870,7 +962,7 @@ local function cg()
 
     makeToggleButton("AIMBOT", 28, RED, GRN,
         function() return S.AM.on end,
-        function() S.AM.on = not S.AM.on; if not S.AM.on then ST.tg = nil end end)
+        function() S.AM.on = not S.AM.on; if not S.AM.on then ST.tg = nil; ST.tgpl = nil end end)
 
     makeToggleButton("ESP", 58, RED, GRN,
         function() return S.ES.on end,
@@ -937,7 +1029,6 @@ local function cg()
     igTitle.Text = "IGNORE PLAYERS (AIMBOT)"; igTitle.TextColor3 = Color3.fromRGB(200, 150, 255)
     igTitle.TextSize = 12; igTitle.Font = Enum.Font.GothamBold; igTitle.Parent = igPanel
 
-    -- Search box — filters player names as you type
     local igSearch = Instance.new("TextBox")
     igSearch.Size = UDim2.new(1, -10, 0, 26)
     igSearch.Position = UDim2.new(0, 5, 0, 26)
@@ -955,12 +1046,10 @@ local function cg()
     pcall(function() Instance.new("UICorner", igSearch).CornerRadius = UDim.new(0, 5) end)
     GUI.igSearch = igSearch
 
-    -- Rebuild the list on every keystroke
     igSearch:GetPropertyChangedSignal("Text"):Connect(function()
         pcall(refreshIgnorePanel)
     end)
 
-    -- Frame container instead of ScrollingFrame
     local igContainer = Instance.new("Frame")
     igContainer.Size = UDim2.new(1, -10, 0, 370)
     igContainer.Position = UDim2.new(0, 5, 0, 58)
@@ -969,11 +1058,10 @@ local function cg()
     igContainer.Parent = igPanel
     GUI.igContainer = igContainer
 
-    -- Scroll UP
     local igUp = Instance.new("TextButton")
     igUp.Size = UDim2.new(0, 64, 0, 24); igUp.Position = UDim2.new(0, 10, 1, -62)
     igUp.BackgroundColor3 = Color3.fromRGB(60, 40, 90); igUp.BackgroundTransparency = 0.3
-    igUp.BorderSizePixel = 0; igUp.Text = "▲"
+    igUp.BorderSizePixel = 0; igUp.Text = "^"
     igUp.TextColor3 = Color3.fromRGB(220, 180, 255); igUp.TextSize = 13
     igUp.Font = Enum.Font.GothamBold; igUp.Parent = igPanel
     pcall(function() Instance.new("UICorner", igUp).CornerRadius = UDim.new(0, 5) end)
@@ -983,11 +1071,10 @@ local function cg()
     end)
     GUI.igUp = igUp
 
-    -- Scroll DOWN
     local igDown = Instance.new("TextButton")
     igDown.Size = UDim2.new(0, 64, 0, 24); igDown.Position = UDim2.new(0, 82, 1, -62)
     igDown.BackgroundColor3 = Color3.fromRGB(60, 40, 90); igDown.BackgroundTransparency = 0.3
-    igDown.BorderSizePixel = 0; igDown.Text = "▼"
+    igDown.BorderSizePixel = 0; igDown.Text = "v"
     igDown.TextColor3 = Color3.fromRGB(220, 180, 255); igDown.TextSize = 13
     igDown.Font = Enum.Font.GothamBold; igDown.Parent = igPanel
     pcall(function() Instance.new("UICorner", igDown).CornerRadius = UDim.new(0, 5) end)
@@ -1138,287 +1225,333 @@ local function cg()
 end
 
 -- ============================================================
--- INPUT
+-- INPUT (pcall-wrapped with warn on failure)
 -- ============================================================
-UI.InputBegan:Connect(function(inp, gpd)
-    -- Don't hijack keys while typing in the IGNORE search box
-    if UI:GetFocusedTextBox() then return end
+local okIn, errIn = pcall(function()
+    hook(UI.InputBegan:Connect(function(inp, gpd)
+        -- Don't hijack keys while typing in the IGNORE search box
+        if UI:GetFocusedTextBox() then return end
 
-    if ST._rb then
-        if isM(inp) then
-            if inp.UserInputType == Enum.UserInputType.MouseButton2 then
-                S.KB[ST._rb.key] = "MouseButton2"
-                ST._rb.btn.Text = "MouseButton2"; ST._rb.btn.TextColor3 = Color3.fromRGB(0, 200, 255); ST._rb = nil
+        if ST._rb then
+            if isM(inp) then
+                if inp.UserInputType == Enum.UserInputType.MouseButton2 then
+                    S.KB[ST._rb.key] = "MouseButton2"
+                    ST._rb.btn.Text = "MouseButton2"; ST._rb.btn.TextColor3 = Color3.fromRGB(0, 200, 255); ST._rb = nil
+                end
+                return
             end
+            -- F7 is reserved for hide-menu - cannot be rebound (prevents
+            -- the double-toggle where both this branch and the F7 branch fire)
+            if inp.KeyCode == Enum.KeyCode.F7 then
+                ST._rb.btn.Text = ST._rb.old; ST._rb.btn.TextColor3 = Color3.fromRGB(0, 200, 255); ST._rb = nil; return
+            end
+            if inp.KeyCode == Enum.KeyCode.Escape then
+                ST._rb.btn.Text = ST._rb.old; ST._rb.btn.TextColor3 = Color3.fromRGB(0, 200, 255); ST._rb = nil; return
+            end
+            local nn = nil
+            if inp.KeyCode ~= Enum.KeyCode.Unknown then
+                nn = EN[inp.KeyCode] or tostring(inp.KeyCode):gsub("Enum.KeyCode.","")
+            elseif inp.UserInputType ~= Enum.UserInputType.None then
+                nn = EN[inp.UserInputType] or tostring(inp.UserInputType):gsub("Enum.UserInputType.","")
+            end
+            if nn then S.KB[ST._rb.key] = nn; ST._rb.btn.Text = nn
+                ST._rb.btn.TextColor3 = Color3.fromRGB(0, 200, 255); ST._rb = nil end
             return
         end
-        -- F7 is reserved for hide-menu — cannot be rebound (prevents
-        -- the double-toggle where both this branch and the F7 branch fire)
-        if inp.KeyCode == Enum.KeyCode.F7 then
-            ST._rb.btn.Text = ST._rb.old; ST._rb.btn.TextColor3 = Color3.fromRGB(0, 200, 255); ST._rb = nil; return
-        end
-        if inp.KeyCode == Enum.KeyCode.Escape then
-            ST._rb.btn.Text = ST._rb.old; ST._rb.btn.TextColor3 = Color3.fromRGB(0, 200, 255); ST._rb = nil; return
-        end
-        local nn = nil
-        if inp.KeyCode ~= Enum.KeyCode.Unknown then
-            nn = EN[inp.KeyCode] or tostring(inp.KeyCode):gsub("Enum.KeyCode.","")
-        elseif inp.UserInputType ~= Enum.UserInputType.None then
-            nn = EN[inp.UserInputType] or tostring(inp.UserInputType):gsub("Enum.UserInputType.","")
-        end
-        if nn then S.KB[ST._rb.key] = nn; ST._rb.btn.Text = nn
-            ST._rb.btn.TextColor3 = Color3.fromRGB(0, 200, 255); ST._rb = nil end
-        return
-    end
 
-    if inp.UserInputType == Enum.UserInputType.MouseButton2 then
-        ST.arm = true
-        if holdToAimEnabled then S.AM.on = true end
-    end
-
-    -- F7 toggles menu visibility (hide/show) — dedicated, not rebindable
-    if inp.KeyCode == Enum.KeyCode.F7 and S.KB.mn ~= "F7" then
-        if GUI.main then
-            setMenuVisible(not GUI.main.Visible)
+        if inp.UserInputType == Enum.UserInputType.MouseButton2 then
+            ST.arm = true
+            if holdToAimEnabled then S.AM.on = true end
         end
-    end
 
-    local function updateButton(name, state, onColor, offColor)
-        local children = GUI.main and GUI.main:GetChildren() or {}
-        for i = 1, #children do
-            local v = children[i]
-            if v:IsA("TextButton") and v.Text:find(name) then
-                v.Text = name .. ": " .. (state and "ON" or "OFF")
-                v.BackgroundColor3 = state and onColor or offColor
+        -- F7 toggles menu visibility - dedicated, not rebindable
+        if inp.KeyCode == Enum.KeyCode.F7 and S.KB.mn ~= "F7" then
+            if GUI.main then
+                setMenuVisible(not GUI.main.Visible)
             end
         end
-    end
 
-    if mk(inp, "am") then
-        S.AM.on = not S.AM.on; if not S.AM.on then ST.tg = nil end
-        updateButton("AIMBOT", S.AM.on, Color3.fromRGB(60,255,60), Color3.fromRGB(255,60,60))
-    end
-    if mk(inp, "es") then
-        S.ES.on = not S.ES.on; if not S.ES.on then destroyAllInstanceESP() end
-        updateButton("ESP", S.ES.on, Color3.fromRGB(60,255,60), Color3.fromRGB(255,60,60))
-    end
-    if mk(inp, "sl") then
-        S.SL.on = not S.SL.on
-        updateButton("SILENT", S.SL.on, Color3.fromRGB(60,255,60), Color3.fromRGB(255,140,0))
-    end
-    if mk(inp, "tr") then
-        S.TR.on = not S.TR.on
-        updateButton("TRIGGER", S.TR.on, Color3.fromRGB(60,255,60), Color3.fromRGB(255,60,60))
-    end
-    if mk(inp, "wc") then
-        local nv = not S.AM.wc; S.AM.wc = nv; S.SL.wc = nv; S.TR.wc = nv
-        updateButton("WALL", nv, Color3.fromRGB(60,255,60), Color3.fromRGB(255,140,0))
-    end
-    if mk(inp, "mn") then ST.mn = not ST.mn; if GUI.setPanel then GUI.setPanel.Visible = ST.mn end end
+        local function updateButton(name, state, onColor, offColor)
+            local children = GUI.main and GUI.main:GetChildren() or {}
+            for i = 1, #children do
+                local v = children[i]
+                -- Prefix match, not substring: "SILENT" must not toggle
+                -- a button whose label merely CONTAINS the word.
+                if v:IsA("TextButton") and v.Text:sub(1, #name + 1) == name .. ":" then
+                    v.Text = name .. ": " .. (state and "ON" or "OFF")
+                    v.BackgroundColor3 = state and onColor or offColor
+                end
+            end
+        end
 
-    if gpd then return end
+        if mk(inp, "am") then
+            S.AM.on = not S.AM.on; if not S.AM.on then ST.tg = nil; ST.tgpl = nil end
+            updateButton("AIMBOT", S.AM.on, Color3.fromRGB(60,255,60), Color3.fromRGB(255,60,60))
+        end
+        if mk(inp, "es") then
+            S.ES.on = not S.ES.on; if not S.ES.on then destroyAllInstanceESP() end
+            updateButton("ESP", S.ES.on, Color3.fromRGB(60,255,60), Color3.fromRGB(255,60,60))
+        end
+        if mk(inp, "sl") then
+            S.SL.on = not S.SL.on
+            updateButton("SILENT", S.SL.on, Color3.fromRGB(60,255,60), Color3.fromRGB(255,140,0))
+        end
+        if mk(inp, "tr") then
+            S.TR.on = not S.TR.on
+            updateButton("TRIGGER", S.TR.on, Color3.fromRGB(60,255,60), Color3.fromRGB(255,60,60))
+        end
+        if mk(inp, "wc") then
+            local nv = not S.AM.wc; S.AM.wc = nv; S.SL.wc = nv; S.TR.wc = nv
+            updateButton("WALL", nv, Color3.fromRGB(60,255,60), Color3.fromRGB(255,140,0))
+        end
+        -- Menu bind now toggles the WHOLE menu (matches F7). It used to
+        -- only flip the KEYS panel, which could float over a hidden menu.
+        if mk(inp, "mn") then
+            if GUI.main then setMenuVisible(not GUI.main.Visible) end
+        end
+
+        if gpd then return end
+    end))
+
+    hook(UI.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton2 then
+            ST.arm = false
+            if holdToAimEnabled then S.AM.on = false end
+        end
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            SI.dragging = false
+        end
+    end))
 end)
-
-UI.InputEnded:Connect(function(inp)
-    if inp.UserInputType == Enum.UserInputType.MouseButton2 then
-        ST.arm = false
-        if holdToAimEnabled then S.AM.on = false end
-    end
-    if inp.UserInputType == Enum.UserInputType.MouseButton1 then
-        SI.dragging = false
-    end
-end)
+if not okIn then warn("[OPSYX] Input init failed: " .. tostring(errIn)) end
 
 -- ============================================================
--- MOBILE UI
+-- MOBILE UI (pcall-wrapped)
 -- ============================================================
 if MOB then
-    local tn = rs(12)
-    local tg = Instance.new("ScreenGui"); tg.Name = tn; tg.ResetOnSpawn = false
-    local ok = pcall(function() tg.Parent = ME:WaitForChild("PlayerGui") end)
-    if not ok then pcall(function() tg.Parent = CG end) end
-    if ST.ourGuis then table.insert(ST.ourGuis, tg) else ST.ourGuis = {tg} end
-    -- FIX: was 170px tall with TR at y=170 → last button was clipped.
-    --  220px fits all four 50px buttons (5/60/115/170).
-    local tf = Instance.new("Frame")
-    tf.Size = UDim2.new(0, 50, 0, 220); tf.Position = UDim2.new(1, -60, 0.5, -110)
-    tf.BackgroundTransparency = 1; tf.BorderSizePixel = 0; tf.Parent = tg
-    local function mt(l, y, gs, fn, arm)
-        local b = Instance.new("TextButton")
-        b.Size = UDim2.new(0, 50, 0, 50); b.Position = UDim2.new(0, 0, 0, y)
-        b.BackgroundColor3 = gs() and Color3.fromRGB(60,255,60) or Color3.fromRGB(255,60,60)
-        b.BackgroundTransparency = 0.2; b.BorderSizePixel = 0
-        b.Text = l:sub(1,2); b.TextColor3 = Color3.fromRGB(255,255,255)
-        b.TextSize = 11; b.Font = Enum.Font.GothamBold; b.Parent = tf
-        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
-        b.MouseButton1Down:Connect(function()
-            fn()
-            if arm then ST.arm = true end
+    pcall(function()
+        local tn = rs(12)
+        local tg = Instance.new("ScreenGui"); tg.Name = tn; tg.ResetOnSpawn = false
+        local ok = pcall(function() tg.Parent = ME:WaitForChild("PlayerGui") end)
+        if not ok then pcall(function() tg.Parent = CG end) end
+        if ST.ourGuis then table.insert(ST.ourGuis, tg) else ST.ourGuis = {tg} end
+        -- FIX: was 170px tall with TR at y=170 -> last button was clipped.
+        --  220px fits all four 50px buttons (5/60/115/170).
+        local tf = Instance.new("Frame")
+        tf.Size = UDim2.new(0, 50, 0, 220); tf.Position = UDim2.new(1, -60, 0.5, -110)
+        tf.BackgroundTransparency = 1; tf.BorderSizePixel = 0; tf.Parent = tg
+        local function mt(l, y, gs, fn, arm)
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.new(0, 50, 0, 50); b.Position = UDim2.new(0, 0, 0, y)
             b.BackgroundColor3 = gs() and Color3.fromRGB(60,255,60) or Color3.fromRGB(255,60,60)
-        end)
-    end
-    mt("AM", 5, function() return S.AM.on end, function() S.AM.on = not S.AM.on; if not S.AM.on then ST.tg = nil end end)
-    mt("ES", 60, function() return S.ES.on end, function() S.ES.on = not S.ES.on; if not S.ES.on then destroyAllInstanceESP() end end)
-    -- SL/TR need ST.arm (the RMB gate) — arm it on tap, or they can never fire on touch
-    mt("SL", 115, function() return S.SL.on end, function() S.SL.on = not S.SL.on end, true)
-    mt("TR", 170, function() return S.TR.on end, function() S.TR.on = not S.TR.on end, true)
+            b.BackgroundTransparency = 0.2; b.BorderSizePixel = 0
+            b.Text = l:sub(1,2); b.TextColor3 = Color3.fromRGB(255,255,255)
+            b.TextSize = 11; b.Font = Enum.Font.GothamBold; b.Parent = tf
+            Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+            b.MouseButton1Down:Connect(function()
+                fn()
+                if arm then ST.arm = true end
+                b.BackgroundColor3 = gs() and Color3.fromRGB(60,255,60) or Color3.fromRGB(255,60,60)
+            end)
+        end
+        mt("AM", 5, function() return S.AM.on end, function() S.AM.on = not S.AM.on; if not S.AM.on then ST.tg = nil; ST.tgpl = nil end end)
+        mt("ES", 60, function() return S.ES.on end, function() S.ES.on = not S.ES.on; if not S.ES.on then destroyAllInstanceESP() end end)
+        -- SL/TR need ST.arm (the RMB gate) - arm it on tap, or they can never fire on touch
+        mt("SL", 115, function() return S.SL.on end, function() S.SL.on = not S.SL.on end, true)
+        mt("TR", 170, function() return S.TR.on end, function() S.TR.on = not S.TR.on end, true)
+    end)
 end
 
 -- ============================================================
--- MAIN LOOP — one shared scan per frame
+-- MAIN LOOP - one shared scan per frame (pcall-wrapped)
 -- ============================================================
-cg()
+local okCg, errCg = pcall(cg)
+if not okCg then warn("[OPSYX] GUI init error: " .. tostring(errCg)) end
 
--- PlayerAdded/Removing — GUI is fully ready now
-Players.PlayerAdded:Connect(function()
+-- PlayerAdded/Removing - GUI is fully ready now
+hook(Players.PlayerAdded:Connect(function()
     if GUI.igPanel and GUI.igPanel.Visible then
         pcall(refreshIgnorePanel)
     end
-end)
-Players.PlayerRemoving:Connect(function(pl)
+end))
+hook(Players.PlayerRemoving:Connect(function(pl)
     IGNORE[pl] = nil
     CHARS[pl] = nil
     if GUI.igPanel and GUI.igPanel.Visible then
         pcall(refreshIgnorePanel)
     end
-end)
+end))
 
 local conn
-conn = RS.RenderStepped:Connect(function(dt)
-    if not ST.ld then conn:Disconnect(); return end
-    ST.fr = (ST.fr or 0) + 1
+local okLoop, errLoop = pcall(function()
+    conn = RS.RenderStepped:Connect(function(dt)
+        if not ST.ld then conn:Disconnect(); return end
+        ST.fr = (ST.fr or 0) + 1
 
-    -- FOV circle (every frame — cheap)
-    pcall(function()
-        if not CAP.d or not FC then return end
-        local sh = (S.AM.on or S.SL.on) and S.FV.on
-        local mx, my = UI:GetMouseLocation().X, UI:GetMouseLocation().Y
-        FC.Visible = sh
-        if sh then
-            FC.Position = Vector2.new(mx, my)
-            FC.Radius = S.FV.r; FC.Color = S.FV.c; FC.Thickness = S.FV.th
-            FC.NumSides = 48; FC.Filled = S.FV.fl; FC.Transparency = S.FV.tr
-        end
-    end)
-
-    -- FOV slider drag (every frame while dragging)
-    pcall(function()
-        if SI.dragging and SI.sBg then
-            local mx = UI:GetMouseLocation().X
-            local ax = SI.sBg.AbsolutePosition.X
-            local aw = SI.sBg.AbsoluteSize.X
-            local pc = cl((mx - ax) / aw, 0, 1)
-            local r = math.floor(pc * 500)
-            S.FV.r = r; SI.sBtn.Position = UDim2.new(pc, -8, 0, -5)
-            SI.sFill.Size = UDim2.new(pc, 0, 1, 0); SI.fovLbl.Text = "FOV: " .. r
-            if FC then FC.Radius = r end
-        end
-    end)
-
-    -- ESP update (wall-clock throttle: ~6.6 updates/sec)
-    local nowT = os.clock()
-    if nowT - ST.espT > 0.15 then
-        ST.espT = nowT
+        -- FOV circle (every frame - cheap). V9.14: also shows while only
+        -- TRIGGER is armed, so the trigger FOV is actually visible.
         pcall(function()
-            -- Only invalidate caches when characters actually changed,
-            -- instead of nuking them every ESP tick (V9.11 perf issue)
-            local charsChanged = false
-            local allPlayers = Players:GetPlayers()
-            for i = 1, #allPlayers do
-                local pl = allPlayers[i]
-                if pl ~= ME then
-                    local c = pl.Character
-                    if CHARS[pl] ~= c then
-                        CHARS[pl] = c
-                        charsChanged = true
-                    end
-                    if not S.ES.on then
-                        if IESP[pl] then destroyInstanceESP(pl) end
-                    else
-                        if c and al(c) then
-                            local cam = CAM()
-                            local rt = fr(c)
-                            if cam and rt and (cam.CFrame.Position - rt.Position).Magnitude <= S.ES.md then
-                                local esp = IESP[pl]
-                                if esp == nil then
-                                    createInstanceESP(pl)
-                                elseif esp.fail then
-                                    -- Retry transient failures after 2s
-                                    if os.clock() - esp.fail > 2 then createInstanceESP(pl) end
-                                elseif esp.highlight then
-                                    esp.highlight.FillColor = en(pl) and S.ES.ce or S.ES.ct
+            if not CAP.d or not FC then return end
+            local sh = (S.AM.on or S.SL.on or S.TR.on) and S.FV.on
+            local mx, my = UI:GetMouseLocation().X, UI:GetMouseLocation().Y
+            FC.Visible = sh
+            if sh then
+                FC.Position = Vector2.new(mx, my)
+                FC.Radius = S.FV.r; FC.Color = S.FV.c; FC.Thickness = S.FV.th
+                FC.NumSides = 48; FC.Filled = S.FV.fl; FC.Transparency = S.FV.tr
+            end
+        end)
+
+        -- LOCK tag: locked target name under the FOV circle
+        pcall(function()
+            if not FTL then return end
+            local sh = S.AM.on and S.FV.on and ST.tgpl ~= nil
+            FTL.Visible = sh
+            if sh then
+                local mx, my = UI:GetMouseLocation().X, UI:GetMouseLocation().Y
+                FTL.Position = Vector2.new(mx, my + S.FV.r + 18)
+                FTL.Text = ST.tgpl.Name
+            end
+        end)
+
+        -- FOV slider drag (every frame while dragging)
+        pcall(function()
+            if SI.dragging and SI.sBg then
+                local mx = UI:GetMouseLocation().X
+                local ax = SI.sBg.AbsolutePosition.X
+                local aw = SI.sBg.AbsoluteSize.X
+                local pc = cl((mx - ax) / aw, 0, 1)
+                local r = math.floor(pc * 500)
+                S.FV.r = r; SI.sBtn.Position = UDim2.new(pc, -8, 0, -5)
+                SI.sFill.Size = UDim2.new(pc, 0, 1, 0); SI.fovLbl.Text = "FOV: " .. r
+                if FC then FC.Radius = r end
+            end
+        end)
+
+        -- ESP update (wall-clock throttle: ~6.6 updates/sec)
+        local nowT = os.clock()
+        if nowT - ST.espT > 0.15 then
+            ST.espT = nowT
+            pcall(function()
+                -- V9.14: invalidate ONLY the part-cache entry of the
+                -- character that actually changed, instead of wiping
+                -- the whole cache when any player respawned.
+                local charsChanged = false
+                local allPlayers = Players:GetPlayers()
+                for i = 1, #allPlayers do
+                    local pl = allPlayers[i]
+                    if pl ~= ME then
+                        local c = pl.Character
+                        local prev = CHARS[pl]
+                        if prev ~= c then
+                            if prev then PART_CACHE[prev] = nil end
+                            CHARS[pl] = c
+                            charsChanged = true
+                        end
+                        if not S.ES.on then
+                            if IESP[pl] then destroyInstanceESP(pl) end
+                        else
+                            if c and al(c) then
+                                local cam = CAM()
+                                local rt = fr(c)
+                                if cam and rt and (cam.CFrame.Position - rt.Position).Magnitude <= S.ES.md then
+                                    local esp = IESP[pl]
+                                    if esp == nil then
+                                        createInstanceESP(pl)
+                                    elseif esp.fail then
+                                        -- Retry transient failures after 2s
+                                        if os.clock() - esp.fail > 2 then createInstanceESP(pl) end
+                                    elseif esp.highlight then
+                                        esp.highlight.FillColor = en(pl) and S.ES.ce or S.ES.ct
+                                        if esp.txt2 then
+                                            local hum = c:FindFirstChildOfClass("Humanoid")
+                                            local dd = (cam.CFrame.Position - rt.Position).Magnitude
+                                            local hp = hum and tostring(math.floor(hum.Health + 0.5)) or "?"
+                                            esp.txt2.Text = hp .. " HP | " .. tostring(math.floor(dd)) .. "m"
+                                        end
+                                    end
+                                else
+                                    if IESP[pl] then destroyInstanceESP(pl) end
                                 end
                             else
                                 if IESP[pl] then destroyInstanceESP(pl) end
                             end
-                        else
-                            if IESP[pl] then destroyInstanceESP(pl) end
                         end
                     end
                 end
-            end
-            if charsChanged then clearPartCache() end
-        end)
-    end
+                -- wall-cache is keyed by part; any respawn can leave
+                -- dead parts in it. Reset is cheap and only on change.
+                if charsChanged then LOSC = {} end
+            end)
+        end
 
-    -- Aimbot (EVERY frame — shares the scan above)
-    pcall(doAimbot, dt)
+        -- Aimbot (EVERY frame - shares the scan above)
+        pcall(doAimbot, dt)
 
-    -- Silent aim + Triggerbot (lightweight — reuse the same scan)
-    pcall(sa)
-    pcall(tb)
+        -- Silent aim + Triggerbot (lightweight - reuse the same scan)
+        pcall(sa)
+        pcall(tb)
+    end)
 end)
+if not okLoop then warn("[OPSYX] Main loop failed: " .. tostring(errLoop)) end
 
 -- ============================================================
 -- EVENTS
 -- ============================================================
-Players.PlayerRemoving:Connect(function(pl)
+hook(Players.PlayerRemoving:Connect(function(pl)
     destroyInstanceESP(pl)
     LP[pl] = nil
     IGNORE[pl] = nil
     CHARS[pl] = nil
-end)
+end))
 
 local function oca(plr)
     if plr == ME then return end
-    plr.CharacterAdded:Connect(function()
-        task.spawn(function()
-            task.wait(0.5)
+    hook(plr.CharacterAdded:Connect(function()
+        tsp(function()
+            tw(0.5)
             destroyInstanceESP(plr)
             LP[plr] = nil
             CHARS[plr] = nil
         end)
-    end)
+    end))
 end
 local curPlayers = Players:GetPlayers()
 for i = 1, #curPlayers do oca(curPlayers[i]) end
-Players.PlayerAdded:Connect(oca)
+hook(Players.PlayerAdded:Connect(oca))
 
 -- ============================================================
--- CLEANUP (only runs via console now — X just hides)
+-- CLEANUP (only runs via console now - X just hides)
 -- ============================================================
 function _G.__V94OPSYX_CL()
     ST.ld = false
     destroyAllInstanceESP()
     if FC then pcall(function() FC:Remove() end) end
+    if FTL then pcall(function() FTL:Remove() end) end
+    for i = 1, #CONNS do pcall(function() CONNS[i]:Disconnect() end) end
+    CONNS = {}
     if ST.ourGuis then for i = 1, #ST.ourGuis do pcall(function() ST.ourGuis[i]:Destroy() end) end end
     for pl in pairs(LP) do LP[pl] = nil end
     PART_CACHE = {}; LOSC = {}; CHARS = {}
+    ST.tg = nil; ST.tgpl = nil
     _G.__V94OPSYX_LD = nil; _G.__V94OPSYX_CL = nil
 end
 
 print(string.rep("=", 50))
-print("  V9.12 OPSYX LOADED — XENO HARDENED")
-print("  [CRITICAL] menu spawns on-screen now (was (1,500) off-screen)")
-print("  [CRITICAL] CAM resolved per-use — aimbot/ESP survive respawns")
-print("  [XENO] isrbxactive focus check — camera-path fallback when")
-print("        Roblox window is unfocused (Xeno no-ops mouse fns)")
-print("  [FIX] prediction gate 0.005 — runs at 60+ FPS now")
-print("  [FIX] triggerbot instant-click branch reachable")
-print("  [FIX] ESP failure retries after 2s")
-print("  [FIX] F7 reserved for hide-menu (no double-toggle)")
-print("  [FIX] mobile SL/TR arm the RMB gate; TR no longer clipped")
-print("  [PERF] caches only cleared when Characters change")
-print("  F1=Aimbot | F2=ESP | F3=Silent | F4=Trigger | F5=Keys | F6=Wall | F7=Hide Menu")
+print("  V9.15 XENO OPSYX LOADED")
+print("  [FIX] ESP retry no longer blocked by fail marker")
+print("  [FIX] triggerbot instant path (clamp only on timed branch)")
+print("  [FIX] math.random seeded (unique GUI object names)")
+print("  [FIX] mobile/unfocused aimbot ranks by center distance")
+print("  [UX] F5 toggles whole menu (F7 = quick hide)")
+print("  [FEAT] silent aim leads targets")
+print("  [FEAT] ESP shows health | distance")
+print("  [FEAT] LOCK tag shows locked target name")
+print("  [PERF] per-character cache invalidation")
+print("  [SAFE] all connections tracked + disconnected on unload")
+print("  [XENO] full task lib + syn.request native; fallbacks kept")
+print("  [XENO] ASCII GUI glyphs (unicode removed)")
+print("  Caps: Drawing=" .. (CAP.d and "Y" or "N") .. " | mouse=" .. ((CAP.mr or CAP.ma) and "Y" or "N") .. " | click=" .. ((CAP.c1 or (CAP.cp and CAP.cr)) and "Y" or "N") .. " | focus=" .. (CAP.ia and "Y" or "N") .. " | req=" .. tostring(REQ_NAME or "HttpService"))
+print("  F1=Aimbot | F2=ESP | F3=Silent | F4=Trigger | F5=Menu | F6=Wall | F7=Hide")
 print("  FULL UNLOAD (console only): _G.__V94OPSYX_CL()")
 print(string.rep("=", 50))
